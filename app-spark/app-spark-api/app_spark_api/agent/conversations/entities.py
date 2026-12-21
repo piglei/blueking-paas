@@ -196,6 +196,13 @@ class RuntimeStateResponse(Schema):
         default_factory=list,
         description="当前挂起等待用户回答的结构化提问列表；没有待回答提问或没有活跃 Runtime 时为空列表",
     )
+    pending_initial_prompt: str | None = Field(
+        default=None,
+        description=(
+            "从一句话创建项目时尚未发出的第一句话；仅在活跃的 1 号空会话且没有进行中轮次时返回，"
+            "用于页面刷新后自动补发首轮对话，其余情况为 null"
+        ),
+    )
 
 
 class PreviewResponse(Schema):
@@ -288,6 +295,13 @@ class StartRunRequest(Schema):
             "不在可选列表里、或 direct 来源下不是内置模型时返回 422 MODEL_NOT_AVAILABLE"
         ),
     )
+    is_initial_prompt: bool = Field(
+        default=False,
+        description=(
+            "标记本轮为「从一句话创建项目」后的首句自动发送；服务端在会话行锁下确认会话仍为空才放行，"
+            "已有消息或状态时返回 409 INITIAL_PROMPT_ALREADY_SENT，避免刷新或并发标签页重复发送"
+        ),
+    )
 
     @model_validator(mode="after")
     def check_has_input(self) -> Self:
@@ -295,6 +309,9 @@ class StartRunRequest(Schema):
         has_ask_user = bool(self.ask_user_responses)
         if has_user_input and has_ask_user:
             raise ValueError("ask_user_responses cannot be combined with content or attachment_ids")
+
+        if self.is_initial_prompt and has_ask_user:
+            raise ValueError("is_initial_prompt cannot be combined with ask_user_responses")
 
         # 纯空白和空串一样算没说话：只发一个空格给模型，换来的只会是一句「请问有什么可以帮你」。
         if not has_user_input and not has_ask_user:

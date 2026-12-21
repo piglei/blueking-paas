@@ -34,7 +34,11 @@ from app_spark_api.agent.conversations.attachments import (
     build_attachment_uri,
     is_image,
 )
-from app_spark_api.agent.conversations.exceptions import ConversationClosedError, ModelImageInputUnsupportedError
+from app_spark_api.agent.conversations.exceptions import (
+    ConversationClosedError,
+    InitialPromptAlreadySentError,
+    ModelImageInputUnsupportedError,
+)
 from app_spark_api.agent.conversations.lifecycle.utils import (
     CLOSED_MESSAGE,
     reject_if_closed_meanwhile,
@@ -72,6 +76,7 @@ async def start_run(
     model_id: str | None = None,
     attachment_ids: Sequence[UUID] = (),
     ask_user_responses: Sequence[AskUserResponseInput] = (),
+    is_initial_prompt: bool = False,
 ) -> AgentRun:
     """Submit one turn or structured question answer and return its open event stream.
 
@@ -106,6 +111,11 @@ async def start_run(
     # 会照常把 Runtime 重新拉起来，被回收的 workspace 也会被重新占上。
     if not conversation.is_live:
         raise ConversationClosedError(CLOSED_MESSAGE.format(id=conversation.id))
+
+    # 首句自动发送前先快速挡掉已有用户消息的会话，不必白付一次拉起 Runtime 的开销；
+    # 真正的并发互斥仍在 _start_user_message_run 的会话行锁下完成。
+    if is_initial_prompt and await ConversationUserMessage.objects.filter(conversation=conversation).aexists():
+        raise InitialPromptAlreadySentError(f"Conversation {conversation.id} already has messages or state")
 
     # 附件归属、模型可用性和模型能力都在拉起沙箱、写入用户消息之前查：这一轮本来就不会发生，
     # 不该为它付启动成本，也不该在历史里留一条没有回答的输入。绑定时还会在锁下复查一次归属。
@@ -156,6 +166,7 @@ async def start_run(
         attachment_ids=attachment_ids,
         run_attachments=run_attachments,
         image_input=image_input,
+        only_if_empty=is_initial_prompt,
     )
 
 
@@ -209,13 +220,18 @@ async def _start_user_message_run(
     attachment_ids: Sequence[UUID],
     run_attachments: Sequence[ConversationAttachment],
     image_input: bool,
+    only_if_empty: bool = False,
 ) -> AgentRun:
     """Record a user message row and submit a normal turn to the Runtime."""
     # run_id 在请求 Runtime 之前就随消息落库。Runtime 一接受，/health 就会报出这个 run_id，前端随即可以
     # 拿它来停；要是等 Runtime 应答后再补写，这中间 stop_run 的归属校验会把一个真实的 run 当成不存在。
     # 落库在前，也就不会因为浏览器断开或任务取消而丢掉用户输入与 run 的关联。
     message = await sync_to_async(ConversationUserMessage.objects.create_for_conversation)(
-        conversation, content=content, run_id=run_id, attachment_ids=attachment_ids
+        conversation,
+        content=content,
+        run_id=run_id,
+        attachment_ids=attachment_ids,
+        only_if_empty=only_if_empty,
     )
     try:
         run = await client.start_run(

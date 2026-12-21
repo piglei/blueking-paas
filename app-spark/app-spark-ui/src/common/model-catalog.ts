@@ -34,10 +34,12 @@ export const createStartRunRequest = (
   content: string,
   modelId?: string,
   attachmentIds: string[] = [],
+  isInitialPrompt = false,
 ): StartRunRequest => ({
   content,
   ...(modelId ? { model_id: modelId } : {}),
   ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
+  ...(isInitialPrompt ? { is_initial_prompt: true } : {}),
 });
 
 export const createAnswerRunRequest = (

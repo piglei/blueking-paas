@@ -40,6 +40,7 @@ stateDiagram-v2
 | 这一轮是否已经全部落库 | `running` 与 `replication_pending` 都回到 `false`，见[复制是最终一致的](#复制是最终一致的) |
 | 下一轮能否直接复用现有 Runtime | `runtime_ready`，前端据此显示「正在准备运行环境」 |
 | 是否暂停在澄清提问上 | 会话状态接口的 `pending_questions`（非空时等待用户回答或发送新消息旁路） |
+| 建项目首句是否尚未发出 | 会话状态接口的 `pending_initial_prompt`（仅活跃 1 号空会话且未运行时返回，用于刷新后自动补发；发送时带 `is_initial_prompt: true`，后端在会话行锁下防重，已发出时返回 409 `INITIAL_PROMPT_ALREADY_SENT`） |
 
 会话列表刻意不报运行情况，否则一页 20 条就是 20 次对 Runtime 的健康检查。
 

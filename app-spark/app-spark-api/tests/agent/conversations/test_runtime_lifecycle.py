@@ -31,7 +31,8 @@ from app_spark_api.agent.runtime import AgentUnavailableError, AskUserOption, As
 from app_spark_api.core.projects.models import Project
 from tests.agent.conversations.support import HEALTH, FakeClient, FakeProvider, FakeRun, install_fake_provider
 
-pytestmark = pytest.mark.django_db
+# get_state 与 stop_run 都通过异步 ORM 读库（使用独立连接），fixture 里未提交的事务行对它们不可见。
+pytestmark = pytest.mark.django_db(transaction=True)
 
 
 @pytest.fixture

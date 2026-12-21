@@ -20,6 +20,8 @@ export const ApiErrorCode = {
   PREVIEW_PORT_TAKEN: 'PREVIEW_PORT_TAKEN',
   /** 要停的那一轮已经结束，或它所在的 Runtime 已经不在了。 */
   RUN_NOT_RUNNING: 'RUN_NOT_RUNNING',
+  /** 建项目首句已由另一请求发出，不能重复作为首句发送。 */
+  INITIAL_PROMPT_ALREADY_SENT: 'INITIAL_PROMPT_ALREADY_SENT',
   /** 当前没有挂起的待确认问题，或提交的回答与挂起问题不匹配。 */
   ASK_USER_CONFLICT: 'ASK_USER_CONFLICT',
   /** 提交的问题回答未通过校验（例如漏答或选项不合法）。 */

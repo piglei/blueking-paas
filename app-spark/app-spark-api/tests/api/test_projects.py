@@ -309,6 +309,44 @@ async def test_creating_from_a_prompt_opens_the_first_conversation_without_sendi
     assert str(conversation.id) == body["conversation"]["conversation_id"]
     assert not await ConversationUserMessage.objects.filter(conversation=conversation).aexists()
 
+    # 首轮尚未发出前，查看 1 号会话状态能拿到 pending_initial_prompt，刷新页面后可据此补发。
+    state_response = await aapi_client.get(f"{PROJECTS_URL}{body['project']['id']}/conversations/1/")
+    assert state_response.status_code == HTTPStatus.OK
+    assert state_response.json()["pending_initial_prompt"] == "做一个番茄钟小工具"
+
+    # 一旦首条用户输入落库，pending_initial_prompt 立即清空，防止后续刷新重复发送。
+    await ConversationUserMessage.objects.acreate(
+        conversation=conversation,
+        content="做一个番茄钟小工具",
+        run_id="run-initial",
+        owner=conversation.owner,
+        tenant_id=conversation.tenant_id,
+    )
+    after_response = await aapi_client.get(f"{PROJECTS_URL}{body['project']['id']}/conversations/1/")
+    assert after_response.status_code == HTTPStatus.OK
+    assert after_response.json()["pending_initial_prompt"] is None
+
+    # 首条消息已落库后再以 is_initial_prompt=True 重复提交，服务端直接返回 409 INITIAL_PROMPT_ALREADY_SENT。
+    duplicate_response = await aapi_client.post(
+        f"{PROJECTS_URL}{body['project']['id']}/conversations/1/runs/",
+        data={"content": "做一个番茄钟小工具", "is_initial_prompt": True},
+        content_type="application/json",
+    )
+    assert duplicate_response.status_code == HTTPStatus.CONFLICT
+    assert duplicate_response.json()["code"] == "INITIAL_PROMPT_ALREADY_SENT"
+
+    # is_initial_prompt 不能与 ask_user_responses 混用。
+    invalid_response = await aapi_client.post(
+        f"{PROJECTS_URL}{body['project']['id']}/conversations/1/runs/",
+        data={
+            "is_initial_prompt": True,
+            "ask_user_responses": [{"tool_call_id": "call-1", "answers": [], "cancelled": True}],
+        },
+        content_type="application/json",
+    )
+    assert invalid_response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert invalid_response.json()["code"] == "VALIDATION_ERROR"
+
 
 async def test_creating_from_a_prompt_retries_with_another_id_when_the_generated_one_is_taken(
     aapi_client, bk_user, monkeypatch

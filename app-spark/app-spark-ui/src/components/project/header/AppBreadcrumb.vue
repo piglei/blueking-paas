@@ -370,8 +370,14 @@ const fetchCurrentProject = async () => {
     if (request === currentProjectRequest && projectId.value === id) {
       const current = (data.items || []).find(item => item.id === id) ?? null;
       currentProjectData.value = current;
-      if (current && !projectName.value) {
-        projectStore.setProjectName(id, current.name);
+      if (current) {
+        if (!projectName.value) {
+          projectStore.setProjectName(id, current.name);
+        }
+        // 刷新页面时自动命名可能还在后台跑：名称仍是占位 ID 且尚未在轮询时，静默探测一次。
+        if (current.name === id && intRenamingStatus.value === 'idle') {
+          void projectStore.pollProjectIntRenaming(id, { onlyIfPending: true });
+        }
       }
     }
   } catch (error) {

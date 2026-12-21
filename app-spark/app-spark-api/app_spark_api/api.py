@@ -33,6 +33,7 @@ from app_spark_api.agent.conversations.api import router as conversations_router
 from app_spark_api.agent.conversations.exceptions import (
     AttachmentStorageError,
     ConversationClosedError,
+    InitialPromptAlreadySentError,
     InvalidHistoryCursorError,
     ModelImageInputUnsupportedError,
     RunNotFoundError,
@@ -100,6 +101,7 @@ _EXCEPTION_ERROR_CODES: dict[type[Exception], APIError] = {
     InvalidHistoryCursorError: error_codes.INVALID_HISTORY_CURSOR,
     RunNotFoundError: error_codes.RUN_NOT_FOUND,
     RunNotInProgressError: error_codes.RUN_NOT_RUNNING,
+    InitialPromptAlreadySentError: error_codes.INITIAL_PROMPT_ALREADY_SENT,
     AttachmentStorageError: error_codes.ATTACHMENT_STORAGE_UNAVAILABLE,
     ModelImageInputUnsupportedError: error_codes.MODEL_IMAGE_INPUT_UNSUPPORTED,
     ConversationStateError: error_codes.CONVERSATION_STATE_UNAVAILABLE,

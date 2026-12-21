@@ -77,6 +77,11 @@ const CATCH_UP_INTERVAL_MS = 2000;
 const MAX_CATCH_UP_FAILURES = 3;
 const INT_RENAMING_POLL_INTERVAL_MS = 2000;
 const INT_RENAMING_MAX_DURATION_MS = 30000;
+/**
+ * 刷新打断刚发起的首轮建沙箱后，旧请求在后台异步 abandon 沙箱可能需要几秒；
+ * 自动补发首句若跨 worker 撞上 AGENT_WORKSPACE_BUSY，按以下退避重试后再决定是否报错。
+ */
+const INITIAL_BUSY_RETRY_DELAYS_MS = [1500, 2000, 2500] as const;
 const READ_ONLY_WORKSPACE_TOOLS = new Set([
   'read_file',
   'list_directory',
@@ -89,6 +94,21 @@ const READ_ONLY_WORKSPACE_TOOLS = new Set([
 ]);
 
 const createId = () => `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+const waitWithSignal = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
+  if (signal.aborted) {
+    resolve();
+    return;
+  }
+  const onAbort = () => {
+    clearTimeout(timer);
+    resolve();
+  };
+  const timer = setTimeout(() => {
+    signal.removeEventListener('abort', onAbort);
+    resolve();
+  }, ms);
+  signal.addEventListener('abort', onAbort, { once: true });
+});
 const toolMayMutateWorkspace = (name: unknown) => {
   const normalized = String(name || '');
   return Boolean(normalized) && !READ_ONLY_WORKSPACE_TOOLS.has(normalized);
@@ -148,6 +168,8 @@ export const useProjectStore = defineStore('project', () => {
     content: string;
     modelId?: string;
   } | null>(null);
+  /** 服务端会话状态里返回的尚未发出的建项目首句，供页面刷新后自动补发。 */
+  const pendingInitialPrompt = ref<string | null>(null);
   // 取更早一页历史用的游标，null 表示已经翻到会话开头（或者还没拉过第一页）。
   const historyCursor = ref<string | null>(null);
   const loadingEarlier = ref(false);
@@ -270,18 +292,32 @@ export const useProjectStore = defineStore('project', () => {
     return pending?.projectId === id ? pending : null;
   };
 
+  const consumePendingInitialPrompt = () => {
+    const prompt = pendingInitialPrompt.value;
+    pendingInitialPrompt.value = null;
+    return prompt;
+  };
+
   const setProjectName = (id: string, name: string) => {
     if (id === projectId.value && name) projectName.value = name;
   };
 
   /**
-   * 仅在「从第一句话创建项目」后调用。任务结束或 30 秒后静默停止；
+   * 轮询「从第一句话创建项目」后的后台智能命名结果。任务结束或 30 秒后静默停止；
    * 用户已手动改名时，页面上的名称不再是占位项目 ID，因此不会被 AI 结果覆盖。
+   *
+   * `onlyIfPending` 用于刷新后恢复轮询：首次查询确认仍是 `pending` 才进入命名中视觉态，
+   * 避免手动建的项目或已结束任务闪烁动画。
    */
-  const pollProjectIntRenaming = async (id: string) => {
+  const pollProjectIntRenaming = async (
+    id: string,
+    { onlyIfPending = false }: { onlyIfPending?: boolean } = {},
+  ) => {
+    intRenamingGeneration += 1;
     const generation = intRenamingGeneration;
     const deadline = Date.now() + INT_RENAMING_MAX_DURATION_MS;
-    intRenamingStatus.value = 'pending';
+    let enteredPending = !onlyIfPending;
+    if (enteredPending) intRenamingStatus.value = 'pending';
     while (Date.now() < deadline) {
       if (generation !== intRenamingGeneration || projectId.value !== id) return;
       let result: ProjectIntRenamingResponse;
@@ -300,15 +336,19 @@ export const useProjectStore = defineStore('project', () => {
           && (!projectName.value || projectName.value === id || projectName.value === result.name)
         ) {
           projectName.value = result.name;
-          intRenamingStatus.value = 'completed';
+          intRenamingStatus.value = enteredPending ? 'completed' : 'idle';
         } else {
           intRenamingStatus.value = 'idle';
         }
         return;
       }
       if (result.status === 'failed') {
-        intRenamingStatus.value = 'failed';
+        intRenamingStatus.value = enteredPending ? 'failed' : 'idle';
         return;
+      }
+      if (!enteredPending) {
+        enteredPending = true;
+        intRenamingStatus.value = 'pending';
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -364,6 +404,7 @@ export const useProjectStore = defineStore('project', () => {
     running.value = state.running;
     runId.value = state.run_id ?? null;
     pendingQuestions.value = state.pending_questions ?? [];
+    pendingInitialPrompt.value = state.pending_initial_prompt ?? null;
     if (pendingQuestions.value.length) {
       hydratePendingAskUsers(messages.value, pendingQuestions.value);
     }
@@ -402,6 +443,7 @@ export const useProjectStore = defineStore('project', () => {
     running.value = false;
     runId.value = null;
     pendingQuestions.value = [];
+    pendingInitialPrompt.value = null;
     awaitingRunStart.value = false;
     replicationPending.value = false;
     runtimeReady.value = false;
@@ -961,7 +1003,22 @@ export const useProjectStore = defineStore('project', () => {
       if (stillBound()) status.value = state.running ? 'thinking' : 'idle';
     }
     // 历史没拉回来，或这次绑定已经过期，都不要在眼前这段上接着补事件。
-    if (historyLoaded && stillBound()) scheduleCatchUp(true);
+    if (historyLoaded && stillBound()) {
+      // 并发窗口：getConversation 时首句还未落库（仍带 pending_initial_prompt），但紧接着拉历史时
+      // 刷新前的首轮已经写入了用户消息。此时首句已发出，清掉待补发标记避免再插第二条乐观气泡，
+      // 并立即强制追一次状态，避免停留在过期的 running=false 空闲态。
+      const initialPromptLandedDuringLoad = (
+        Boolean(state.pending_initial_prompt)
+        && messages.value.some(item => item.role === 'user')
+      );
+      if (initialPromptLandedDuringLoad) {
+        pendingInitialPrompt.value = null;
+      }
+      scheduleCatchUp(
+        true,
+        initialPromptLandedDuringLoad ? { immediate: true, force: true } : undefined,
+      );
+    }
   };
 
   /**
@@ -1061,6 +1118,7 @@ export const useProjectStore = defineStore('project', () => {
     running.value = false;
     runId.value = null;
     pendingQuestions.value = [];
+    pendingInitialPrompt.value = null;
     replicationPending.value = false;
     runtimeReady.value = false;
     uiEventSeq.value = 0;
@@ -1114,7 +1172,10 @@ export const useProjectStore = defineStore('project', () => {
       }
       if (token !== enterToken) return;
       const bound = bindConversation(state);
-      startPreviewInBackground(state);
+      // 还有建项目时的首条 prompt 待补发：不并行拉起预览，避免与紧接着的首轮对话争抢沙箱。
+      if (!state.pending_initial_prompt) {
+        startPreviewInBackground(state);
+      }
       await bound;
     } finally {
       if (token === enterToken) entering.value = false;
@@ -1266,12 +1327,19 @@ export const useProjectStore = defineStore('project', () => {
     liveAssistant: ChatMessage;
     /** 后端直接拒绝（4xx/5xx）或抛错时的收尾钩子；返回 true 表示已完成错误展示与清理。 */
     onError: (error: unknown, refused: boolean) => Promise<boolean>;
+    /** 仅用于建项目首句自动发送：遇到 AGENT_WORKSPACE_BUSY 时的退避重试间隔。 */
+    retryWorkspaceBusyDelaysMs?: readonly number[];
   }
 
   /**
    * 发起一轮 `/runs/` SSE 并推进界面状态，供普通发送消息与提交澄清回答共用。
    */
-  const executeRun = async ({ payload, liveAssistant, onError }: ExecuteRunOptions) => {
+  const executeRun = async ({
+    payload,
+    liveAssistant,
+    onError,
+    retryWorkspaceBusyDelaysMs,
+  }: ExecuteRunOptions) => {
     const runProjectId = projectId.value;
     const runNumber = conversationNumber.value;
     if (!runProjectId || runNumber == null) return false;
@@ -1288,6 +1356,7 @@ export const useProjectStore = defineStore('project', () => {
     // 服务端明确拒绝了这一轮（4xx/5xx 响应）：没有一轮在跑，眼前的报错就是结果，不用去对齐。
     let refused = false;
     let failed = false;
+    let attachedExistingRun = false;
     const controller = new AbortController();
     liveRunAbort = controller;
     // 代数在取消时立刻加一，比项目号、会话号变得更早：openConversation 还在等接口时，
@@ -1332,12 +1401,57 @@ export const useProjectStore = defineStore('project', () => {
         await pendingPreview.done;
         if (!stillCurrent()) return false;
       }
-      const response = await startConversationRun(
-        runProjectId,
-        runNumber,
-        payload,
-        controller.signal,
-      );
+      let response: Response;
+      const busyRetryDelays = retryWorkspaceBusyDelaysMs ?? [];
+      for (let attempt = 0; ; attempt++) {
+        try {
+          response = await startConversationRun(
+            runProjectId,
+            runNumber,
+            payload,
+            controller.signal,
+          );
+          break;
+        } catch (error) {
+          const isInitialPromptConflict = isApiError(
+            error,
+            ApiErrorCode.INITIAL_PROMPT_ALREADY_SENT,
+          );
+          const isWorkspaceBusy = isApiError(error, ApiErrorCode.AGENT_WORKSPACE_BUSY);
+          if ((!isInitialPromptConflict && !isWorkspaceBusy) || !stillCurrent()) {
+            throw error;
+          }
+          if (isWorkspaceBusy) {
+            if (attempt >= busyRetryDelays.length) throw error;
+            await waitWithSignal(busyRetryDelays[attempt], controller.signal);
+            if (!stillCurrent()) return false;
+          }
+          try {
+            const latest = await getConversation(runProjectId, runNumber, { globalError: false });
+            if (!stillCurrent()) return false;
+            // 另一标签页或刷新前那次请求已经成功启动首轮：直接切回历史与轮询追赶，不重复发。
+            if (
+              latest.running
+              || latest.replication_pending
+              || latest.ui_event_seq > seqBeforeRun
+              || !latest.pending_initial_prompt
+            ) {
+              attachedExistingRun = true;
+              if (liveRunAbort === controller) liveRunAbort = null;
+              await bindConversation(latest);
+              return true;
+            }
+          } catch {
+            if (!stillCurrent()) return false;
+          }
+          // 极短窗口：前一次请求落库后立即被 Runtime 拒绝并删回了消息，若还有重试预算则退避再试。
+          if (isInitialPromptConflict) {
+            if (attempt >= busyRetryDelays.length) throw error;
+            await waitWithSignal(busyRetryDelays[attempt], controller.signal);
+            if (!stillCurrent()) return false;
+          }
+        }
+      }
       if (!stillCurrent()) return false;
       for await (const event of readSseEvents(response)) {
         // 读到的是上一轮的事件。列表已经换成别的项目或会话，不能再 syncApplyCtx 跟着写过去。
@@ -1408,7 +1522,7 @@ export const useProjectStore = defineStore('project', () => {
     } finally {
       preparingOver = true;
       if (liveRunAbort === controller) liveRunAbort = null;
-      if (stillCurrent()) {
+      if (!attachedExistingRun && stillCurrent()) {
         awaitingRunStart.value = false;
         liveAssistant.progress = '';
         const stillInMessages = messages.value.some(item => item.id === liveAssistant.id);
@@ -1453,6 +1567,7 @@ export const useProjectStore = defineStore('project', () => {
     attachments: ChatAttachment[] = [],
     modelId?: string,
     lifecycle?: ChatSendLifecycle,
+    options?: { retryWorkspaceBusyDelaysMs?: readonly number[]; isInitialPrompt?: boolean },
   ) => {
     const content = text.trim();
     const readyAttachments = attachments.filter(attachment => (
@@ -1489,6 +1604,7 @@ export const useProjectStore = defineStore('project', () => {
     // 自己发消息就改由这条 SSE 来画。补历史如果还在飞，不能再写进同一条消息。
     stopCatchUp();
     liveRunGeneration += 1;
+    pendingInitialPrompt.value = null;
     const previousPending = [...pendingQuestions.value];
     pendingQuestions.value = [];
 
@@ -1517,8 +1633,9 @@ export const useProjectStore = defineStore('project', () => {
     const liveAssistant = messages.value[messages.value.length - 1];
 
     await executeRun({
-      payload: createStartRunRequest(content, modelId, attachmentIds),
+      payload: createStartRunRequest(content, modelId, attachmentIds, options?.isInitialPrompt),
       liveAssistant,
+      retryWorkspaceBusyDelaysMs: options?.retryWorkspaceBusyDelaysMs,
       onError: async (error, refused) => {
         if (refused) {
           restoreRejectedDraft();
@@ -1564,6 +1681,24 @@ export const useProjectStore = defineStore('project', () => {
         }
         return true;
       },
+    });
+  };
+
+  /** 发送建项目后的首条 prompt，服务端行锁防重；撞上旧沙箱清理或并发首轮时自动接管或退避重试。 */
+  const sendInitialMessage = (
+    text: string,
+    modelId?: string,
+    retryDelaysMs: readonly number[] = INITIAL_BUSY_RETRY_DELAYS_MS,
+  ) => {
+    // 历史里已有用户消息（例如首轮在进页期间刚好落库）时不再乐观插入第二条用户气泡，改为直接追赶状态。
+    if (messages.value.some(item => item.role === 'user')) {
+      pendingInitialPrompt.value = null;
+      scheduleCatchUp(true, { immediate: true, force: true });
+      return Promise.resolve();
+    }
+    return sendMessage(text, [], modelId, undefined, {
+      isInitialPrompt: true,
+      retryWorkspaceBusyDelaysMs: retryDelaysMs,
     });
   };
 
@@ -1698,9 +1833,11 @@ export const useProjectStore = defineStore('project', () => {
     fetchArchivedConversations,
     queueInitialMessage,
     consumeInitialMessage,
+    consumePendingInitialPrompt,
     setProjectName,
     pollProjectIntRenaming,
     sendMessage,
+    sendInitialMessage,
     answerQuestions,
     stopRun,
   };

@@ -229,6 +229,8 @@ export interface RuntimeStateResponse {
   run_id?: string | null;
   /** 上一轮通过 ask_user_question 暂停后挂起、等待用户回答的问题列表。 */
   pending_questions?: PendingQuestion[];
+  /** 从一句话创建项目时尚未发出的首条 prompt；仅活跃 1 号空会话且未运行时返回。 */
+  pending_initial_prompt?: string | null;
 }
 
 /**
@@ -296,6 +298,7 @@ export interface StartRunRequest {
   model_id?: string;
   attachment_ids?: string[];
   ask_user_responses?: AskUserResponseInput[];
+  is_initial_prompt?: boolean;
 }
 
 export interface ListUiEventsQuery {

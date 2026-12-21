@@ -46,3 +46,7 @@ class AttachmentStorageError(Exception):
 
 class ModelImageInputUnsupportedError(Exception):
     """这一轮带了图片，但本轮所用的模型不支持图片输入。"""
+
+
+class InitialPromptAlreadySentError(Exception):
+    """建项目首句已经发出（会话已有用户输入或状态），不能再作为首句重复发送。"""

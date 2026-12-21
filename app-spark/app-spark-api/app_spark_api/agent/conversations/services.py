@@ -45,6 +45,7 @@ from app_spark_api.agent.conversations.exceptions import (
     RunNotFoundError,
     RunNotInProgressError,
 )
+from app_spark_api.agent.conversations.initial_prompt import aget_pending_initial_prompt
 from app_spark_api.agent.conversations.internal_api import state_ingest_path
 from app_spark_api.agent.conversations.models import (
     Conversation,
@@ -109,6 +110,9 @@ class ConversationState:
     :param run_id: The turn the live Runtime is running, which is what :func:`stop_run` takes.
         ``None`` when nothing is running, and also briefly at the start of a turn that is
         ``running`` but not under way yet.
+    :param pending_questions: Structured ``ask_user_question`` tool calls awaiting user response.
+    :param pending_initial_prompt: Unsent initial prompt recorded when the Project was created
+        from a prompt, returned only for an empty live conversation #1 that is not running.
     """
 
     context_version: int
@@ -121,6 +125,7 @@ class ConversationState:
     runtime_ready: bool = False
     run_id: str | None = None
     pending_questions: tuple[PendingQuestion, ...] = ()
+    pending_initial_prompt: str | None = None
 
 
 async def get_dev_server_status(conversation: Conversation) -> str | None:
@@ -382,7 +387,7 @@ async def get_state(conversation: Conversation) -> ConversationState:
     """
     context_version, log_seq, ui_event_seq = await sync_to_async(_stored_cursors)(conversation.id)
 
-    stored = ConversationState(
+    current = ConversationState(
         context_version=context_version,
         log_seq=log_seq,
         ui_event_seq=ui_event_seq,
@@ -393,29 +398,29 @@ async def get_state(conversation: Conversation) -> ConversationState:
 
     provider = get_agent_runtime_provider()
     handle = await provider.peek(str(conversation.id))
-    if handle is None:
-        return stored
+    if handle is not None:
+        try:
+            health = await AgentRuntimeClient(handle).health()
+        except AgentUnavailableError:
+            # Agent 空闲退出或崩溃、而沙箱还没被回收的那段时间里，前端每轮询一次都会走到这里。
+            # 如实报「没有可用的运行环境」，不重建也不回收：那是下一轮对话 ensure 的事，查询不写数据。
+            # 同 get_dev_server_status，按 info 打、不带 traceback，免得轮询把日志刷满。
+            logger.info("Conversation %s has a Runtime that cannot be read, reporting none", conversation.id)
+        else:
+            current = attrs.evolve(
+                current,
+                running=health.running,
+                replication_pending=health.replication_pending,
+                model=health.model,
+                dev_server_status=health.dev_server_status,
+                run_id=health.run_id,
+                pending_questions=health.pending_questions,
+                # 有一轮在跑时 ensure 不会换掉它（超龄也一样），下一轮要么复用、要么因忙被拒，都不用准备。
+                runtime_ready=health.running or not await provider.needs_replacement(str(conversation.id)),
+            )
 
-    try:
-        health = await AgentRuntimeClient(handle).health()
-    except AgentUnavailableError:
-        # Agent 空闲退出或崩溃、而沙箱还没被回收的那段时间里，前端每轮询一次都会走到这里。
-        # 如实报「没有可用的运行环境」，不重建也不回收：那是下一轮对话 ensure 的事，查询不写数据。
-        # 同 get_dev_server_status，按 info 打、不带 traceback，免得轮询把日志刷满。
-        logger.info("Conversation %s has a Runtime that cannot be read, reporting none", conversation.id)
-        return stored
-
-    return attrs.evolve(
-        stored,
-        running=health.running,
-        replication_pending=health.replication_pending,
-        model=health.model,
-        dev_server_status=health.dev_server_status,
-        run_id=health.run_id,
-        pending_questions=health.pending_questions,
-        # 有一轮在跑时 ensure 不会换掉它（超龄也一样），下一轮要么复用、要么因忙被拒，都不用准备。
-        runtime_ready=health.running or not await provider.needs_replacement(str(conversation.id)),
-    )
+    pending_initial_prompt = await aget_pending_initial_prompt(conversation, current)
+    return attrs.evolve(current, pending_initial_prompt=pending_initial_prompt)
 
 
 async def read_ui_events(

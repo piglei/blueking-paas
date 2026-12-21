@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 from django.db import models, transaction
 from django.db.models import F
 
+from app_spark_api.agent.conversations.exceptions import InitialPromptAlreadySentError
 from app_spark_api.agent.conversations.state_models import (
     ConversationMessage,
     ConversationUiEvent,
@@ -213,6 +214,7 @@ class ConversationUserMessageManager(models.Manager["ConversationUserMessage"]):
         content: str,
         run_id: str | None = None,
         attachment_ids: Sequence[uuid.UUID] = (),
+        only_if_empty: bool = False,
     ) -> ConversationUserMessage:
         """在同一个事务里固定用户输入的位置、保存原文，并把附件绑定到这条输入上。
 
@@ -220,16 +222,15 @@ class ConversationUserMessageManager(models.Manager["ConversationUserMessage"]):
         :param content: 用户输入原文，只带附件时可以为空串。
         :param run_id: 即将用来提交这条输入的 run，由调用方在请求 Runtime 之前生成。
         :param attachment_ids: 本轮引用的附件，必须属于这个会话且尚未被任何一轮使用。
+        :param only_if_empty: 为 ``True`` 时要求会话尚未有任何用户输入或推进状态，否则拒绝写入；
+            用于建项目首句自动发送的并发去重。
         :return: 带租户、所有者和 after_seq 的消息；空事件频道使用游标 0。
         :raises APIError: ATTACHMENT_NOT_FOUND 或 ATTACHMENT_ALREADY_USED，见 select_unsent。
+        :raises InitialPromptAlreadySentError: ``only_if_empty=True`` 且会话已有用户输入或状态。
         """
         with transaction.atomic():
             # 与 state.append_records 使用同一把会话行锁，避免读游标和创建消息之间插入事件。
             locked = Conversation.objects.select_for_update().get(pk=conversation.pk)
-
-            # 调用方在拉起 Runtime 之前已经查过一遍，这里在锁下复查：两轮并发抢同一个附件时，
-            # 只有先拿到行锁的那一轮能绑上，另一轮在这里看到它已被占用。
-            ConversationAttachment.objects.select_for_update().select_unsent(locked, attachment_ids)
 
             # 按联合索引的顺序取第一条即可得到最大 seq，无需取回完整事件内容。
             after_seq = (
@@ -238,6 +239,20 @@ class ConversationUserMessageManager(models.Manager["ConversationUserMessage"]):
                 .values_list("seq", flat=True)
                 .first()
             )
+
+            # 建项目首句自动发送时在会话行锁下确认仍是空会话：刷新或并发标签页的多个请求在这里串行，
+            # 只有最先拿到锁的那一次能写入并提交 Runtime，其余全部以 409 退让。
+            if only_if_empty and (
+                after_seq
+                or self.filter(conversation=locked).exists()
+                or ConversationMessage.objects.filter(conversation=locked).exists()
+            ):
+                raise InitialPromptAlreadySentError(f"Conversation {locked.id} already has messages or state")
+
+            # 调用方在拉起 Runtime 之前已经查过一遍，这里在锁下复查：两轮并发抢同一个附件时，
+            # 只有先拿到行锁的那一轮能绑上，另一轮在这里看到它已被占用。
+            ConversationAttachment.objects.select_for_update().select_unsent(locked, attachment_ids)
+
             message = self.create(
                 conversation=locked,
                 content=content,

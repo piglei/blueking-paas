@@ -605,3 +605,218 @@ test('历史加载失败留有 history-error 占位时提交回答，新开助�
   assert.equal(store.messages[0].id, 'history-error');
   assert.equal(store.messages[1].blocks.some(block => block.text === '收到，继续执行。'), true);
 });
+
+test('刷新进入存在 pending_initial_prompt 的空项目时跳过预览预热并允许消费补发', async () => {
+  handlers.listConversations = async () => ({
+    items: [{
+      number: NUMBER,
+      conversation_id: 'c1',
+      is_live: true,
+      created_at: '2026-01-01T00:00:00Z',
+      closed_at: null,
+    }],
+    count: 1,
+  });
+  serverState = conversationState({ pending_initial_prompt: '做一个番茄钟小工具' });
+  handlers.startConversationPreview = async () => ({ outcome: 'no_project' });
+
+  await store.enterProject(PROJECT);
+
+  assert.deepEqual(callsOf('startConversationPreview'), []);
+  assert.equal(store.consumePendingInitialPrompt(), '做一个番茄钟小工具');
+  assert.equal(store.consumePendingInitialPrompt(), null);
+});
+
+test('sendInitialMessage 遇到 AGENT_WORKSPACE_BUSY 时退避重试并成功接上 SSE', async () => {
+  serverState = conversationState({ pending_initial_prompt: '做一个番茄钟小工具' });
+  const sse = controlledSse();
+  let attempts = 0;
+  handlers.startConversationRun = async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      throw new RequestError('AGENT_WORKSPACE_BUSY', '工作区正忙');
+    }
+    return sse.response;
+  };
+
+  const sending = store.sendInitialMessage('做一个番茄钟小工具', undefined, [0, 0]);
+  await settle();
+  await settle();
+
+  assert.equal(attempts, 2);
+  sse.send({ type: 'RUN_STARTED', runId: RUN });
+  sse.send({ type: 'TEXT_MESSAGE_START', messageId: 'm1', role: 'assistant' });
+  sse.send({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'm1', delta: '好的，马上做。' });
+  sse.send({ type: 'TEXT_MESSAGE_END', messageId: 'm1' });
+  serverState = conversationState({ ui_event_seq: 4, pending_initial_prompt: null });
+  sse.send({ type: 'RUN_FINISHED' });
+  sse.close();
+
+  await sending;
+  assert.equal(store.status, 'idle');
+  const reply = store.messages[store.messages.length - 1];
+  assert.equal(reply.tone, undefined);
+  assert.equal(reply.blocks.some(block => block.text === '好的，马上做。'), true);
+});
+
+test('sendInitialMessage 重试前发现另一请求已启动首轮时改为追赶，不重复发', async () => {
+  serverState = conversationState({ pending_initial_prompt: '做一个番茄钟小工具' });
+  handlers.startConversationRun = async () => {
+    // 模拟旧请求在退避期间已把首轮交给 Runtime
+    serverState = conversationState({
+      running: true,
+      run_id: RUN,
+      pending_initial_prompt: null,
+    });
+    throw new RequestError('AGENT_WORKSPACE_BUSY', '工作区正忙');
+  };
+  handlers.listHistory = async () => ({
+    records: [{
+      user_message: {
+        id: 'u1',
+        content: '做一个番茄钟小工具',
+        created_at: '2026-01-01T00:00:00Z',
+        attachments: [],
+      },
+    }],
+    next_cursor: null,
+    last_seq: 0,
+  });
+
+  await store.sendInitialMessage('做一个番茄钟小工具', undefined, [0, 0]);
+
+  assert.equal(callsOf('startConversationRun').length, 1);
+  assert.equal(callsOf('startConversationRun')[0][2]?.is_initial_prompt, true);
+  assert.equal(store.status, 'thinking');
+  assert.equal(store.running, true);
+  assert.equal(store.messages.filter(item => item.role === 'user').length, 1);
+});
+
+test('sendInitialMessage 收到 INITIAL_PROMPT_ALREADY_SENT 时直接接管已有结果，不重复发送也不报错', async () => {
+  serverState = conversationState({ pending_initial_prompt: '做一个番茄钟小工具' });
+  handlers.startConversationRun = async () => {
+    // 模拟前一次未断连的请求已经跑完首轮
+    serverState = conversationState({
+      running: false,
+      ui_event_seq: 4,
+      pending_initial_prompt: null,
+    });
+    throw new RequestError('INITIAL_PROMPT_ALREADY_SENT', 'The initial prompt has already been sent.');
+  };
+  handlers.listHistory = async () => ({
+    records: [
+      {
+        user_message: {
+          id: 'u1',
+          content: '做一个番茄钟小工具',
+          created_at: '2026-01-01T00:00:00Z',
+          attachments: [],
+        },
+      },
+      {
+        ui_event: {
+          seq: 1,
+          run_id: RUN,
+          timestamp: '2026-01-01T00:00:01Z',
+          event: { type: 'TEXT_MESSAGE_START', messageId: 'm1', role: 'assistant' },
+        },
+      },
+      {
+        ui_event: {
+          seq: 2,
+          run_id: RUN,
+          timestamp: '2026-01-01T00:00:01Z',
+          event: { type: 'TEXT_MESSAGE_CONTENT', messageId: 'm1', delta: '已完成。' },
+        },
+      },
+      {
+        ui_event: {
+          seq: 3,
+          run_id: RUN,
+          timestamp: '2026-01-01T00:00:01Z',
+          event: { type: 'TEXT_MESSAGE_END', messageId: 'm1' },
+        },
+      },
+    ],
+    next_cursor: null,
+    last_seq: 4,
+  });
+
+  await store.sendInitialMessage('做一个番茄钟小工具', undefined, [0, 0]);
+
+  assert.equal(callsOf('startConversationRun').length, 1);
+  assert.equal(callsOf('startConversationRun')[0][2]?.is_initial_prompt, true);
+  assert.equal(store.status, 'idle');
+  assert.equal(store.messages.filter(item => item.role === 'user').length, 1);
+  assert.equal(store.messages[1].tone, undefined);
+  assert.equal(store.messages[1].blocks.some(block => block.text === '已完成。'), true);
+});
+
+test('getConversation 与 listHistory 之间首句刚好落库时，清空待补发标记且不出现重复用户气泡', async () => {
+  handlers.listConversations = async () => ({
+    items: [{
+      number: NUMBER,
+      conversation_id: 'c1',
+      is_live: true,
+      created_at: '2026-01-01T00:00:00Z',
+      closed_at: null,
+    }],
+    count: 1,
+  });
+  let stateCalls = 0;
+  handlers.getConversation = async () => {
+    stateCalls += 1;
+    // 第一次查询（enterProject）时首句尚未落库；第二次查询（强制追赶）时首轮已在运行
+    if (stateCalls === 1) {
+      return conversationState({ running: false, pending_initial_prompt: '做一个番茄钟小工具' });
+    }
+    return conversationState({ running: true, run_id: RUN, pending_initial_prompt: null });
+  };
+  handlers.listHistory = async () => ({
+    records: [{
+      user_message: {
+        id: 'u1',
+        content: '做一个番茄钟小工具',
+        created_at: '2026-01-01T00:00:00Z',
+        attachments: [],
+      },
+    }],
+    next_cursor: null,
+    last_seq: 0,
+  });
+
+  await store.enterProject(PROJECT);
+  await settle();
+
+  assert.equal(store.consumePendingInitialPrompt(), null);
+  assert.equal(store.messages.filter(item => item.role === 'user').length, 1);
+  assert.equal(store.status, 'thinking');
+  assert.equal(store.running, true);
+
+  // 即便调用方从内存兜底再次触发 sendInitialMessage，也不得重复插入用户气泡或发起 /runs/
+  await store.sendInitialMessage('做一个番茄钟小工具', undefined, [0, 0]);
+  assert.equal(callsOf('startConversationRun').length, 0);
+  assert.equal(store.messages.filter(item => item.role === 'user').length, 1);
+});
+
+test('pollProjectIntRenaming(onlyIfPending) 在 404 或已完成时不触发命名中状态，仅 pending 时恢复轮询', async () => {
+  // 手动项目返回 404：保持 idle，不闪烁动画
+  handlers.getProjectIntRenaming = async () => {
+    throw new RequestError('PROJECT_INT_RENAMING_NOT_FOUND', 'not found');
+  };
+  await store.pollProjectIntRenaming(PROJECT, { onlyIfPending: true });
+  assert.equal(store.intRenamingStatus, 'idle');
+
+  // 已完成的命名：直接更新名称，不触发命名中动画
+  store.setProjectName(PROJECT, PROJECT);
+  handlers.getProjectIntRenaming = async () => ({
+    status: 'completed',
+    name: '番茄钟',
+    completed_at: '2026-01-01T00:00:00Z',
+    error_at: null,
+    error_msg: '',
+  });
+  await store.pollProjectIntRenaming(PROJECT, { onlyIfPending: true });
+  assert.equal(store.projectName, '番茄钟');
+  assert.equal(store.intRenamingStatus, 'idle');
+});

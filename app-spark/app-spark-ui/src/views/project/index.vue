@@ -55,12 +55,13 @@ watch(() => route.params.projectId, async (projectId) => {
       modelCatalogStore.loadCatalog(),
     ]);
     if (String(route.params.projectId || '') !== id) return;
-    if (initialMessage) {
+    const recoveredPrompt = projectStore.consumePendingInitialPrompt();
+    const promptToSend = initialMessage?.content ?? recoveredPrompt;
+    if (promptToSend) {
       void projectStore.pollProjectIntRenaming(id);
-      await projectStore.sendMessage(
-        initialMessage.content,
-        [],
-        initialMessage.modelId,
+      await projectStore.sendInitialMessage(
+        promptToSend,
+        initialMessage ? initialMessage.modelId : modelCatalogStore.requestModelId,
       );
     }
   } catch (error) {

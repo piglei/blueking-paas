@@ -68,6 +68,11 @@ class ErrorCodes:
     # conversation's is a bug in the caller, one that has already ended is just late.
     RUN_NOT_FOUND = ErrorCode(_("This conversation has no such run."), status_code=HTTPStatus.NOT_FOUND)
     RUN_NOT_RUNNING = ErrorCode(_("This run is not in progress."), status_code=HTTPStatus.CONFLICT)
+    # 刷新页面或多标签页并发自动发送建项目首句时，只有最先拿到会话行锁的那次请求能发出；
+    # 后到的请求收到 409 后改回读状态/历史，避免首句被重复发给模型。
+    INITIAL_PROMPT_ALREADY_SENT = ErrorCode(
+        _("The initial prompt has already been sent."), status_code=HTTPStatus.CONFLICT
+    )
 
     # --- Conversation attachments -----------------------------------------------------------------
     ATTACHMENT_NOT_FOUND = ErrorCode(_("No such attachment in this conversation."), status_code=HTTPStatus.NOT_FOUND)
